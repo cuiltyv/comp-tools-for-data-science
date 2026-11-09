@@ -1,0 +1,36 @@
+"""Shared configuration. Every script and notebook imports paths and seeds from here."""
+from pathlib import Path
+import random
+
+import numpy as np
+
+# ---------- paths ----------
+ROOT = Path(__file__).resolve().parents[1]   # project root, wherever the repo is cloned
+RAW_DIR = ROOT / "data" / "raw"              # mitbih_train.csv, mitbih_test.csv (put here the data downloaded from the kaggle link: https://www.kaggle.com/datasets/shayanfazeli/heartbeat?resource=download&select=mitbih_train.csv)
+PROCESSED_DIR = ROOT / "data" / "processed"  # train/val/test .npz files
+FIG_DIR = ROOT / "results" / "figures"
+
+# ---------- reproducibility ----------
+SEED = 42
+
+# ---------- data facts ----------
+N_SAMPLES = 187        # samples per beat in the Kaggle CSVs
+FS = 125               # sampling rate in Hz -> 8 ms per sample
+CLASS_NAMES = ["N", "S", "V", "F", "Q"]   # labels 0..4
+
+# ---------- preprocessing choices ----------
+VAL_FRAC = 0.10        # stratified validation split taken from the training set
+#WINDOW_LEN = 125       # fixed-window variant keeps the first 125 samples (1.0 s);
+WINDOW_LEN = 50        # 400 ms; >=97.7% of beats in every class have no padding inside it (can try with different lengths later)
+
+
+def set_seeds(seed: int = SEED) -> None:
+    """Fix all random seeds. Call once at the top of every script/notebook."""
+    random.seed(seed)
+    np.random.seed(seed)
+    try:                       # torch is not installed yet; this part activates once it is
+        import torch
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+    except ImportError:
+        pass
