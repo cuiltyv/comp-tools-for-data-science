@@ -68,3 +68,19 @@ Labels: 0 = N, 1 = S, 2 = V, 3 = F, 4 = Q.
 - Two variants: full 187 samples, and a 50-sample window (400 ms), where ≥97.7% of beats in every class have no padding.
 - Stratified 10% validation split from train (seed 42, set in `src/config.py`).
 - Checked: no exact duplicate beats within or between train and test.
+
+## Representations (Run A / B / C)
+
+Distance convention for the whole project (`src/distance.py`, `src/config.py`): the 50-sample window as input, cosine similarity on train-centred, L2-normalised vectors. Every metric, LSH and graph step uses `Normaliser` from `src/distance.py`.
+
+Run in this order:
+1. `notebooks/pca.ipynb` saves `data/embeddings/pca_{4,8,16,32}/` (Run B).
+2. `notebooks/convolutional_autoencoder.ipynb` saves `data/embeddings/ae_{4,8,16,32}/` (Run C). About 20 min on CPU.
+3. `notebooks/representations.ipynb` runs experiment E1 (neighbour purity and a linear probe on val) and saves `results/figures/e1_purity_vs_dims.png`.
+
+Main embedding size is `EMBED_DIM = 8`: PCA-32 keeps 99.7% of the variance of a 50-sample window, so 32 is barely compression.
+
+```python
+from src.embeddings import load_embedding
+Z, y = load_embedding("pca_8", "train")   # or "raw", "ae_8", ...
+```
