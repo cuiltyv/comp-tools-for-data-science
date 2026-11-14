@@ -23,6 +23,16 @@ VAL_FRAC = 0.10        # stratified validation split taken from the training set
 #WINDOW_LEN = 125       # fixed-window variant keeps the first 125 samples (1.0 s);
 WINDOW_LEN = 50        # 400 ms; >=97.7% of beats in every class have no padding inside it (can try with different lengths later)
 
+# ---------- distance convention (src/distance.py) ----------
+INPUT_VARIANT = "window"   # main runs use X_win (50); "full" (187) is reported once as an ablation
+CENTER = True              # subtract the train mean before L2-normalising -> cosine on centred vectors
+ADD_LENGTH = False         # main grid without beat length; one extra "+length" row for the best representation
+
+# ---------- embeddings (PCA, autoencoder, ...) ----------
+EMBED_DIR = ROOT / "data" / "embeddings"   # data/embeddings/<name>/<split>.npz, e.g. pca_8/train.npz
+EMBED_DIM = 8              # main size: PCA-32 kept 99.7% of the 50-sample window, so 32 is not real compression
+EMBED_DIMS = [4, 8, 16, 32]   # sweep for the "purity vs dimensions" figure (PCA and autoencoder)
+
 
 def set_seeds(seed: int = SEED) -> None:
     """Fix all random seeds. Call once at the top of every script/notebook."""

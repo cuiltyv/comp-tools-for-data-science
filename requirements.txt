@@ -6,3 +6,7 @@ matplotlib>=3.8
 jupyter
 ipykernel
 tqdm
+torch
+networkx
+python-louvain
+umap-learn
