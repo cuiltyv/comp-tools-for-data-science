@@ -1,4 +1,6 @@
 """Loading, cleaning and normalising the Kaggle MIT-BIH heartbeat CSVs."""
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 import hashlib
@@ -126,8 +128,35 @@ def load_arrays(name):
         return {key: saved[key] for key in saved.files}
 
 
+def _signal_key(variant: str) -> str:
+    if variant == "full":
+        return "X"
+    if variant == "window":
+        return "X_win"
+    raise ValueError("variant must be 'full' or 'window'")
+
+
 def load_split(name, variant="full"):
-    """What teammates use. name: 'train' | 'val' | 'test'; variant: 'full' | 'window'. Returns (X, y)."""
-    arrays = load_arrays(name)
-    X = arrays["X"] if variant == "full" else arrays["X_win"]
-    return X, arrays["y"]
+    """Return the selected signal array and labels for one processed split."""
+    key = _signal_key(variant)
+    with np.load(config.PROCESSED_DIR / f"{name}.npz") as saved:
+        return saved[key], saved["y"]
+
+
+@dataclass(frozen=True)
+class BeatSplit:
+    """Signals, labels, real-sample masks and original CSV row IDs in matching order."""
+
+    signals: np.ndarray
+    labels: np.ndarray
+    mask: np.ndarray
+    row_ids: np.ndarray
+
+
+def load_beat_split(name: str, variant: str) -> BeatSplit:
+    """Load the signal variant and slice its real-sample mask to the same width."""
+    key = _signal_key(variant)
+    with np.load(config.PROCESSED_DIR / f"{name}.npz") as saved:
+        signals = saved[key]
+        mask = saved["mask"][:, :signals.shape[1]].copy()
+        return BeatSplit(signals, saved["y"], mask, saved["idx"])

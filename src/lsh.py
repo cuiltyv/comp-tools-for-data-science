@@ -23,6 +23,9 @@ class SimHashLSH:
     """
 
     def __init__(self, num_bands, bits_per_band, seed=config.SEED):
+        for name, value in [("num_bands", num_bands), ("bits_per_band", bits_per_band)]:
+            if not isinstance(value, (int, np.integer)) or isinstance(value, bool) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
         if bits_per_band > 62:
             raise ValueError("bits_per_band must be <= 62 so a band fits in one int64 key")
         self.num_bands = num_bands
@@ -68,7 +71,10 @@ class SimHashLSH:
         fewer than k candidates were found. Stats are stored in self.stats.
         """
         t0 = time.perf_counter()
+        if not hasattr(self, "data"):
+            raise RuntimeError("call fit(X_train) first")
         self_query = X_query is None
+        _validate_k(k, len(self.data) - int(self_query))
         Q = self.data if self_query else self.normaliser.transform(X_query)
         keys = self._band_keys(Q)
 
@@ -96,14 +102,19 @@ class SimHashLSH:
 
         self.stats = {
             "query_seconds": time.perf_counter() - t0,
-            "avg_candidates": n_candidates.mean(),
-            "share_compared": n_candidates.mean() / len(self.data),   # vs brute force = 1.0
+            "avg_candidates": float(n_candidates.mean()) if len(Q) else 0.0,
+            "share_compared": float(n_candidates.mean()) / len(self.data) if len(Q) else 0.0,
             "queries_without_candidates": int((n_candidates == 0).sum()),
         }
         return ids, sims
 
 
 # ---------- ground truth ----------
+def _validate_k(k, available):
+    if not isinstance(k, (int, np.integer)) or isinstance(k, bool) or not 1 <= k <= available:
+        raise ValueError(f"k must be an integer between 1 and {available}")
+
+
 def exact_knn(X_train, X_query=None, k=10, batch_size=1000):
     """Exact k nearest training beats by cosine (brute force), same convention as SimHashLSH.
 
@@ -113,6 +124,9 @@ def exact_knn(X_train, X_query=None, k=10, batch_size=1000):
     norm = Normaliser()
     A = norm.fit_transform(X_train)
     self_query = X_query is None
+    _validate_k(k, len(A) - int(self_query))
+    if not isinstance(batch_size, (int, np.integer)) or isinstance(batch_size, bool) or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
     B = A if self_query else norm.transform(X_query)
 
     ids = np.empty((len(B), k), dtype=np.int64)
@@ -122,7 +136,7 @@ def exact_knn(X_train, X_query=None, k=10, batch_size=1000):
         if self_query:
             rows = np.arange(len(block))
             block[rows, s + rows] = -np.inf                             # a beat is not its own neighbour
-        top = np.argpartition(-block, k, axis=1)[:, :k]                 # unordered top k (fast)
+        top = np.argpartition(-block, k - 1, axis=1)[:, :k]             # kth is zero-indexed
         top_sims = np.take_along_axis(block, top, axis=1)
         order = np.argsort(-top_sims, axis=1)
         ids[s:s + batch_size] = np.take_along_axis(top, order, axis=1)
@@ -132,8 +146,13 @@ def exact_knn(X_train, X_query=None, k=10, batch_size=1000):
 
 def neighbour_recall(lsh_ids, exact_ids):
     """Share of the true k nearest neighbours that LSH found (1.0 = all of them)."""
-    hits = (lsh_ids[:, :, None] == exact_ids[:, None, :]).any(axis=2)  # -1 never matches
-    return hits.sum() / exact_ids.size
+    lsh_ids, exact_ids = np.asarray(lsh_ids), np.asarray(exact_ids)
+    if lsh_ids.ndim != 2 or lsh_ids.shape != exact_ids.shape or exact_ids.size == 0:
+        raise ValueError("neighbor arrays must have the same nonempty (n_queries, k) shape")
+    if (exact_ids < 0).any():
+        raise ValueError("exact_ids must contain valid reference IDs")
+    hits = sum(len(set(found[found >= 0]) & set(true)) for found, true in zip(lsh_ids, exact_ids))
+    return hits / exact_ids.size
 
 
 def collision_probability(similarity, num_bands, bits_per_band):
@@ -143,17 +162,29 @@ def collision_probability(similarity, num_bands, bits_per_band):
 
 
 # ---------- graph ----------
-def build_knn_graph(ids, sims, mutual=False):
+def build_knn_graph(ids, sims, mutual=False, min_similarity=0.0):
     """Undirected weighted kNN graph as a sparse (n, n) matrix, weights = cosine similarity.
 
     mutual=False keeps an edge if either beat lists the other (union, denser);
     mutual=True keeps it only if both do (stricter). Self-loops are removed.
+    Discard similarities <= min_similarity (default 0), rather than turning
+    dissimilar beats into weak positive edges. Use TRAIN self-query results here;
+    a held-out query-to-training neighbor matrix is not a square training graph.
     """
+    ids, sims = np.asarray(ids), np.asarray(sims)
+    if ids.ndim != 2 or ids.shape != sims.shape or not np.issubdtype(ids.dtype, np.integer):
+        raise ValueError("ids and sims must have matching (n_nodes, k) shapes; ids must be integers")
     n, k = ids.shape
+    if n == 0 or (ids < -1).any() or (ids >= n).any():
+        raise ValueError("graph neighbor IDs must be -1 or a row ID in this square training graph")
+    if not np.isfinite(min_similarity) or min_similarity < 0:
+        raise ValueError("min_similarity must be finite and nonnegative")
+    if not np.isfinite(sims[ids >= 0]).all():
+        raise ValueError("valid neighbor similarities must be finite")
     rows = np.repeat(np.arange(n), k)
     cols = ids.ravel()
-    weights = np.maximum(sims.ravel(), 1e-6)                            # negative similarity -> tiny weight
-    keep = cols >= 0
+    weights = sims.ravel()
+    keep = (cols >= 0) & (cols != rows) & (weights > min_similarity)
     A = sparse.csr_matrix((weights[keep], (rows[keep], cols[keep])), shape=(n, n))
     A = A.minimum(A.T) if mutual else A.maximum(A.T)
     A.setdiag(0)

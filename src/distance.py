@@ -32,16 +32,31 @@ class Normaliser:
         self.mean = None
 
     def fit(self, X_train):
+        X_train = self._validate(X_train)
+        if len(X_train) == 0:
+            raise ValueError("training vectors must not be empty")
         self.mean = X_train.mean(axis=0) if self.center else np.zeros(X_train.shape[1])
         return self
 
     def transform(self, X):
         if self.mean is None:
             raise RuntimeError("call fit(X_train) first")
+        X = self._validate(X)
+        if X.shape[1] != len(self.mean):
+            raise ValueError("query and training feature dimensions must match")
         return l2_normalise(X - self.mean)
 
     def fit_transform(self, X_train):
         return self.fit(X_train).transform(X_train)
+
+    @staticmethod
+    def _validate(X):
+        if np.iscomplexobj(X):
+            raise ValueError("vectors must be real")
+        X = np.asarray(X)
+        if X.ndim != 2 or X.shape[1] == 0 or not np.isfinite(X).all():
+            raise ValueError("vectors must be a finite (n_samples, n_features) array")
+        return X
 
 
 def add_length_feature(X, length, train_length, weight=1.0):
@@ -51,7 +66,7 @@ def add_length_feature(X, length, train_length, weight=1.0):
     information that the 50-sample window drops. Standardise with TRAIN statistics.
     """
     mu, sd = train_length.mean(), train_length.std()
-    z = weight * (length - mu) / sd
+    z = weight * (length - mu) / max(float(sd), 1e-8)
     return np.hstack([X, z[:, None]]).astype(np.float32)
 
 
