@@ -1,8 +1,5 @@
-"""Train the ECG convolutional autoencoder and export its bottleneck codes."""
-
+"""Train the 1D ECG convolutional autoencoder and export its bottleneck codes."""
 import argparse
-from dataclasses import dataclass
-import json
 import math
 
 import numpy as np
@@ -12,76 +9,124 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from src import config
-from src.data import BeatSplit, load_beat_split
+from src.data import load_arrays
 from src.embeddings import save_embedding
 
 
-def conv_block(input_channels: int, output_channels: int, width: int) -> nn.Sequential:
-    """Detect short waveform patterns, then halve the temporal resolution."""
+def conv_block(in_channels: int, out_channels: int, kernel_size: int) -> nn.Sequential:
+    """Create one 1D convolutional block: Conv1d -> BatchNorm1d -> ReLU -> MaxPool1d(2).
+
+    Args:
+        in_channels (int): Number of input channels.
+        out_channels (int): Number of output feature channels.
+        kernel_size (int): Temporal convolution kernel width (uses same-padding).
+
+    Returns:
+        nn.Sequential: Module mapping tensor shape (batch, in_channels, length)
+            to (batch, out_channels, length // 2).
+    """
     return nn.Sequential(
-        nn.Conv1d(input_channels, output_channels, width, padding=width // 2),
-        nn.BatchNorm1d(output_channels),
+        nn.Conv1d(in_channels, out_channels, kernel_size, padding=kernel_size // 2),
+        nn.BatchNorm1d(out_channels),
         nn.ReLU(),
         nn.MaxPool1d(2),
     )
 
 
 class CNNEncoder(nn.Module):
-    """Map a batch of beats (rows × samples) to fixed-width codes."""
+    """Shared 1D CNN encoder backbone mapping raw/windowed beats to fixed-size embeddings."""
 
     def __init__(self, code_size: int) -> None:
+        """Initialise the 3-block 1D CNN encoder and linear projection head.
+
+        Args:
+            code_size (int): Output embedding dimension (e.g., 8 or 32).
+
+        Returns:
+            None
+        """
         super().__init__()
-        self.blocks = nn.Sequential(conv_block(1, 32, 7), conv_block(32, 64, 5), conv_block(64, 128, 5))
+        self.blocks = nn.Sequential(
+            conv_block(1, 32, 7),
+            conv_block(32, 64, 5),
+            conv_block(64, 128, 5),
+        )
         self.pool = nn.AdaptiveAvgPool1d(1)
         self.head = nn.Linear(128, code_size)
 
     def forward(self, signals: torch.Tensor) -> torch.Tensor:
-        features = self.blocks(signals.unsqueeze(1))
-        return self.head(self.pool(features).squeeze(-1))
+        """Encode a batch of 1D ECG beats into fixed-width latent vectors.
+
+        Args:
+            signals (torch.Tensor): Float32 tensor of shape (batch, n_samples).
+
+        Returns:
+            torch.Tensor: Float32 tensor of shape (batch, code_size).
+        """
+        features = self.blocks(signals.unsqueeze(1))      # (batch, 128, n_samples // 8)
+        pooled = self.pool(features).squeeze(-1)          # (batch, 128)
+        return self.head(pooled)                          # (batch, code_size)
 
 
 class CNNAutoencoder(nn.Module):
-    """Use a CNN encoder and a small dense decoder to reconstruct each beat."""
+    """1D CNN encoder paired with a 2-layer MLP decoder for masked beat reconstruction."""
 
     def __init__(self, input_samples: int, code_size: int) -> None:
+        """Initialise the encoder and dense reconstruction decoder.
+
+        Args:
+            input_samples (int): Number of samples per beat (e.g., 50 or 187).
+            code_size (int): Bottleneck embedding dimension.
+
+        Returns:
+            None
+        """
         super().__init__()
-        if input_samples < 8 or code_size < 1:
-            raise ValueError("The autoencoder needs at least 8 input samples and a positive code size")
         self.encoder = CNNEncoder(code_size)
-        self.decoder = nn.Sequential(nn.Linear(code_size, 64), nn.ReLU(), nn.Linear(64, input_samples))
+        self.decoder = nn.Sequential(
+            nn.Linear(code_size, 64),
+            nn.ReLU(),
+            nn.Linear(64, input_samples),
+        )
 
     def forward(self, signals: torch.Tensor) -> torch.Tensor:
+        """Encode and reconstruct a batch of ECG beats.
+
+        Args:
+            signals (torch.Tensor): Float32 tensor of shape (batch, input_samples).
+
+        Returns:
+            torch.Tensor: Float32 tensor of shape (batch, input_samples), reconstructed beats.
+        """
         return self.decoder(self.encoder(signals))
 
 
-@dataclass
-class TrainingResult:
-    """The best validation model, its epoch, and the loss history for the run."""
-
-    model: CNNAutoencoder
-    history: pd.DataFrame
-    best_epoch: int
-
-    @property
-    def best_val_loss(self) -> float:
-        return float(self.history.loc[self.best_epoch - 1, "validation"])
-
-
 def masked_mse(prediction: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    """Average squared error over real samples only, excluding trailing padding."""
+    """Compute mean squared error over real (unpadded) samples only.
+
+    Args:
+        prediction (torch.Tensor): Float32 tensor of shape (batch, n_samples).
+        target (torch.Tensor): Float32 tensor of shape (batch, n_samples).
+        mask (torch.Tensor): Bool or float tensor of shape (batch, n_samples), True/1 on real samples.
+
+    Returns:
+        torch.Tensor: Scalar float32 tensor containing the masked MSE.
+    """
     return ((prediction - target).square() * mask).sum() / mask.sum().clamp_min(1)
-
-
-def beat_dataset(split: BeatSplit) -> TensorDataset:
-    """Keep signals and masks on CPU; labels are not training inputs."""
-    if not len(split.signals) or split.signals.shape != split.mask.shape or not split.mask.any():
-        raise ValueError("Each split needs nonempty, aligned signals and masks with real samples")
-    return TensorDataset(torch.as_tensor(split.signals, dtype=torch.float32), torch.as_tensor(split.mask))
 
 
 @torch.no_grad()
 def validation_loss(model: CNNAutoencoder, loader: DataLoader, device: torch.device) -> float:
-    """Weight each validation batch by its number of real samples."""
+    """Evaluate exact sample-weighted masked MSE across a validation DataLoader.
+
+    Args:
+        model (CNNAutoencoder): Autoencoder to evaluate.
+        loader (DataLoader): Yields (signals, mask) batches of shape (batch, n_samples).
+        device (torch.device): Target compute device.
+
+    Returns:
+        float: Masked MSE averaged over all real validation samples.
+    """
     model.eval()
     squared_error, real_samples = 0.0, 0
     for signals, mask in loader:
@@ -92,21 +137,47 @@ def validation_loss(model: CNNAutoencoder, loader: DataLoader, device: torch.dev
 
 
 def train_autoencoder(
-    train: BeatSplit, val: BeatSplit, code_size: int, *, epochs: int = 50, batch_size: int = 256,
-    seed: int = config.SEED, device: str | torch.device | None = None,
-) -> TrainingResult:
-    """Train without labels and restore the epoch with lowest masked validation error."""
-    if epochs < 1 or batch_size < 1:
-        raise ValueError("epochs and batch_size must be positive")
-    if train.signals.shape[1] != val.signals.shape[1]:
-        raise ValueError("Training and validation beats must have the same sample width")
+    X_train: np.ndarray,
+    mask_train: np.ndarray,
+    X_val: np.ndarray,
+    mask_val: np.ndarray,
+    code_size: int,
+    *,
+    epochs: int = 50,
+    batch_size: int = 256,
+    seed: int = config.SEED,
+    device: str | torch.device | None = None,
+) -> tuple[CNNAutoencoder, pd.DataFrame, int]:
+    """Train the autoencoder without labels and restore the best validation checkpoint.
+
+    Args:
+        X_train (np.ndarray): Float32 array of shape (n_train, n_samples), training beats.
+        mask_train (np.ndarray): Bool array of shape (n_train, n_samples), real-sample mask.
+        X_val (np.ndarray): Float32 array of shape (n_val, n_samples), validation beats.
+        mask_val (np.ndarray): Bool array of shape (n_val, n_samples), real-sample mask.
+        code_size (int): Bottleneck embedding dimension.
+        epochs (int): Number of training epochs.
+        batch_size (int): Mini-batch size.
+        seed (int): Random seed for model initialisation and shuffling.
+        device (str | torch.device | None): Compute device; defaults to CUDA if available else CPU.
+
+    Returns:
+        tuple[CNNAutoencoder, pd.DataFrame, int]:
+            - model: Best-validation ``CNNAutoencoder`` in eval mode.
+            - history: DataFrame with columns ['epoch', 'train', 'validation'].
+            - best_epoch: 1-indexed epoch with lowest validation masked MSE.
+    """
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     torch.manual_seed(seed)
-    model = CNNAutoencoder(train.signals.shape[1], code_size).to(device)
-    train_loader = DataLoader(beat_dataset(train), batch_size=batch_size, shuffle=True,
+    model = CNNAutoencoder(X_train.shape[1], code_size).to(device)
+
+    train_ds = TensorDataset(torch.as_tensor(X_train, dtype=torch.float32), torch.as_tensor(mask_train))
+    val_ds = TensorDataset(torch.as_tensor(X_val, dtype=torch.float32), torch.as_tensor(mask_val))
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,
                               generator=torch.Generator().manual_seed(seed))
-    val_loader = DataLoader(beat_dataset(val), batch_size=batch_size)
+    val_loader = DataLoader(val_ds, batch_size=batch_size)
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+
     best_loss, best_state, best_epoch = math.inf, None, 0
     history = []
 
@@ -114,32 +185,38 @@ def train_autoencoder(
         model.train()
         squared_error, real_samples = 0.0, 0
         for signals, mask in train_loader:
-            count = mask.sum().item()
-            if not count:
-                continue
             signals, mask = signals.to(device), mask.to(device)
             optimizer.zero_grad()
             loss = masked_mse(model(signals), signals, mask)
             loss.backward()
             optimizer.step()
+            count = mask.sum().item()
             squared_error += loss.item() * count
             real_samples += count
 
         val_loss = validation_loss(model, val_loader, device)
         history.append({"epoch": epoch, "train": squared_error / real_samples, "validation": val_loss})
-        if math.isfinite(val_loss) and val_loss < best_loss:
+        if val_loss < best_loss:
             best_loss, best_epoch = val_loss, epoch
-            best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
-    if best_state is None:
-        raise RuntimeError("Training did not produce a finite validation loss")
     model.load_state_dict(best_state)
-    return TrainingResult(model.eval(), pd.DataFrame(history), best_epoch)
+    return model.eval(), pd.DataFrame(history), best_epoch
 
 
 @torch.no_grad()
 def predict(model: nn.Module, signals: np.ndarray, batch_size: int = 1024) -> np.ndarray:
-    """Apply the encoder or full autoencoder in batches, returning CPU arrays."""
+    """Run an encoder or full autoencoder in batches and return a NumPy array on CPU.
+
+    Args:
+        model (nn.Module): PyTorch module (``CNNEncoder`` or ``CNNAutoencoder``).
+        signals (np.ndarray): Float array of shape (n_beats, n_samples).
+        batch_size (int): Number of beats per inference batch.
+
+    Returns:
+        np.ndarray: Float32 array of shape (n_beats, code_size) for the encoder,
+            or (n_beats, n_samples) for the full autoencoder.
+    """
     model.eval()
     device = next(model.parameters()).device
     inputs = torch.as_tensor(signals, dtype=torch.float32)
@@ -147,78 +224,134 @@ def predict(model: nn.Module, signals: np.ndarray, batch_size: int = 1024) -> np
 
 
 def export_autoencoders(
-    dimensions: list[int], *, variant: str, epochs: int = 50, batch_size: int = 256,
-    device: str | None = None, include_test: bool = False,
+    dimensions: list[int],
+    *,
+    variant: str,
+    epochs: int = 50,
+    batch_size: int = 256,
+    device: str | None = None,
+    include_test: bool = False,
 ) -> None:
-    """Train one model per dimension and save codes, weights and diagnostic plots."""
+    """Train one autoencoder per dimension and save embeddings, weights, histories, and plots.
+
+    Args:
+        dimensions (list[int]): Bottleneck dimensions to train (e.g., [4, 8, 16, 32]).
+        variant (str): Input signal variant, 'window' (50 samples) or 'full' (187 samples).
+        epochs (int): Training epochs per model.
+        batch_size (int): Mini-batch size.
+        device (str | None): Optional PyTorch device name ('cpu', 'cuda', 'mps').
+        include_test (bool): If True, also encode and save the test split.
+
+    Returns:
+        None
+    """
+    key = {"full": "X", "window": "X_win"}[variant]
     split_names = ("train", "val", "test") if include_test else ("train", "val")
-    splits = {name: load_beat_split(name, variant) for name in split_names}
+    splits = {name: load_arrays(name) for name in split_names}
+    width = splits["train"][key].shape[1]
+    masks = {name: data["mask"][:, :width] for name, data in splits.items()}
+
     dimensions = sorted(set(dimensions))
-    if not dimensions or dimensions[0] < 1:
-        raise ValueError("Provide at least one positive code dimension")
-    plot_dimension = config.EMBED_DIM if config.EMBED_DIM in dimensions else dimensions[0]
+    plot_dim = config.EMBED_DIM if config.EMBED_DIM in dimensions else dimensions[0]
     histories = {}
-    for dimension in dimensions:
-        result = train_autoencoder(splits["train"], splits["val"], dimension, epochs=epochs,
-                                   batch_size=batch_size, seed=config.SEED, device=device)
-        name = f"ae_{dimension}"
+
+    for d in dimensions:
+        model, history, best_epoch = train_autoencoder(
+            splits["train"][key], masks["train"],
+            splits["val"][key], masks["val"],
+            code_size=d, epochs=epochs, batch_size=batch_size, seed=config.SEED, device=device,
+        )
+        best_val = float(history.loc[best_epoch - 1, "validation"])
+        name = f"ae_{d}"
         folder = config.EMBED_DIR / name
         metadata = {
-            "method": "cnn_autoencoder", "input_variant": variant, "dims": dimension,
-            "input_samples": splits["train"].signals.shape[1], "seed": config.SEED,
-            "masked_loss": True, "normalized": False, "best_epoch": result.best_epoch,
-            "best_val_loss": result.best_val_loss, "epochs": epochs, "batch_size": batch_size,
+            "method": "cnn_autoencoder",
+            "input_variant": variant,
+            "best_epoch": best_epoch,
+            "best_val_loss": best_val,
+            "epochs": epochs,
         }
-        for split_name, split in splits.items():
-            codes = predict(result.model.encoder, split.signals, batch_size=batch_size)
-            save_embedding(name, split_name, codes, split.labels, idx=split.row_ids, metadata=metadata)
-        torch.save({key: value.cpu() for key, value in result.model.state_dict().items()}, folder / "weights.pt")
-        result.history.to_csv(folder / "training_history.csv", index=False)
-        (folder / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-        histories[dimension] = result.history
-        if dimension == plot_dimension:
-            plot_reconstructions(result.model, splits["val"], dimension)
-        print(f"{name}: best epoch {result.best_epoch}, validation masked MSE {result.best_val_loss:.5f}")
+        for split_name, data in splits.items():
+            codes = predict(model.encoder, data[key], batch_size=batch_size)
+            save_embedding(name, split_name, codes, data["y"], idx=data["idx"], metadata=metadata)
+        torch.save({k: v.cpu() for k, v in model.state_dict().items()}, folder / "weights.pt")
+        history.to_csv(folder / "training_history.csv", index=False)
+        histories[d] = history
+        if d == plot_dim:
+            plot_reconstructions(model, splits["val"][key], masks["val"], splits["val"]["y"], d)
+        print(f"{name}: best epoch {best_epoch}, validation masked MSE {best_val:.5f}")
+
     plot_training_curves(histories)
 
 
-def plot_reconstructions(model: CNNAutoencoder, split: BeatSplit, dimension: int) -> None:
-    """Plot one validation beat per present class over its real samples."""
+def plot_reconstructions(
+    model: CNNAutoencoder,
+    signals: np.ndarray,
+    mask: np.ndarray,
+    labels: np.ndarray,
+    dimension: int,
+) -> None:
+    """Plot one validation beat and its reconstruction per class over real samples.
+
+    Args:
+        model (CNNAutoencoder): Trained autoencoder.
+        signals (np.ndarray): Float32 array of shape (n_val, n_samples), validation beats.
+        mask (np.ndarray): Bool array of shape (n_val, n_samples), real-sample mask.
+        labels (np.ndarray): Int array of shape (n_val,), class labels.
+        dimension (int): Bottleneck dimension shown in the figure title.
+
+    Returns:
+        None
+    """
     import matplotlib.pyplot as plt
 
-    classes, rows = np.unique(split.labels, return_index=True)
-    rebuilt = predict(model, split.signals[rows])
-    figure, axes = plt.subplots(1, len(rows), figsize=(4 * len(rows), 3.5), squeeze=False,
-                                sharey=True, layout="constrained")
-    time = np.arange(split.signals.shape[1]) / config.FS
-    for axis, class_id, row, reconstruction in zip(axes[0], classes, rows, rebuilt):
-        mask = split.mask[row].astype(bool)
-        axis.plot(time[mask], split.signals[row, mask], label="Original")
-        axis.plot(time[mask], reconstruction[mask], "--", label="Reconstruction")
-        axis.set(title=config.CLASS_NAMES[class_id], xlabel="Seconds")
+    classes, rows = np.unique(labels, return_index=True)
+    rebuilt = predict(model, signals[rows])
+    fig, axes = plt.subplots(1, len(rows), figsize=(4 * len(rows), 3.5), squeeze=False,
+                             sharey=True, layout="constrained")
+    time = np.arange(signals.shape[1]) / config.FS
+    for ax, class_id, row, rec in zip(axes[0], classes, rows, rebuilt):
+        m = mask[row].astype(bool)
+        ax.plot(time[m], signals[row, m], label="Original")
+        ax.plot(time[m], rec[m], "--", label="Reconstruction")
+        ax.set(title=config.CLASS_NAMES[class_id], xlabel="Seconds")
     axes[0, 0].legend()
-    figure.suptitle(f"Validation reconstructions ({dimension} dimensions)")
+    fig.suptitle(f"Validation reconstructions ({dimension} dimensions)")
     config.FIG_DIR.mkdir(parents=True, exist_ok=True)
-    figure.savefig(config.FIG_DIR / "ae_reconstructions.png", dpi=150)
-    plt.close(figure)
+    fig.savefig(config.FIG_DIR / "ae_reconstructions.png", dpi=150)
+    plt.close(fig)
 
 
 def plot_training_curves(histories: dict[int, pd.DataFrame]) -> None:
-    """Save the validation loss curve for each trained code size."""
+    """Save a log-scale validation masked-MSE plot across trained bottleneck dimensions.
+
+    Args:
+        histories (dict[int, pd.DataFrame]): Mapping from dimension to training history DataFrame.
+
+    Returns:
+        None
+    """
     import matplotlib.pyplot as plt
 
-    figure, axis = plt.subplots(figsize=(7, 4), layout="constrained")
-    for dimension, history in histories.items():
-        axis.plot(history["epoch"], history["validation"], label=f"{dimension} dims")
-    axis.set(xlabel="Epoch", ylabel="Validation masked MSE", yscale="log")
-    axis.legend()
+    fig, ax = plt.subplots(figsize=(7, 4), layout="constrained")
+    for d, history in histories.items():
+        ax.plot(history["epoch"], history["validation"], label=f"{d} dims")
+    ax.set(xlabel="Epoch", ylabel="Validation masked MSE", yscale="log")
+    ax.legend()
     config.FIG_DIR.mkdir(parents=True, exist_ok=True)
-    figure.savefig(config.FIG_DIR / "ae_validation_loss.png", dpi=150)
-    plt.close(figure)
+    fig.savefig(config.FIG_DIR / "ae_validation_loss.png", dpi=150)
+    plt.close(fig)
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Run autoencoder training without a notebook or Colab-specific setup."""
+    """CLI entry point for training and exporting CNN autoencoders.
+
+    Args:
+        argv (list[str] | None): Optional CLI argument list (uses sys.argv if None).
+
+    Returns:
+        None
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dims", nargs="+", type=int, default=config.EMBED_DIMS)
     parser.add_argument("--variant", choices=("window", "full"), default=config.INPUT_VARIANT)

@@ -1,4 +1,4 @@
-"""Shared validation and partition scores for undirected weighted ECG graphs."""
+"""Shared graph helpers and clustering evaluation metrics for undirected weighted ECG graphs."""
 import numpy as np
 from scipy import sparse
 from scipy.sparse.csgraph import connected_components
@@ -6,25 +6,17 @@ from sklearn.metrics import adjusted_rand_score, davies_bouldin_score, normalize
 
 
 def prepare_graph(adjacency):
-    """Return a symmetric float64 CSR copy with self-loops removed.
+    """Return a clean symmetric float64 CSR copy of an adjacency matrix with self-loops removed.
 
-    Input must be square, finite, real, nonnegative and already undirected.
-    This accepts the CSR matrix returned by src.lsh.build_knn_graph. Asymmetric input
-    is rejected: choose union or mutual kNN explicitly in the graph builder.
-    The caller's matrix is never modified.
+    Args:
+        adjacency (scipy.sparse.spmatrix | np.ndarray): Square matrix of shape (n_nodes, n_nodes)
+            with nonnegative edge weights.
+
+    Returns:
+        scipy.sparse.csr_matrix: Symmetric float64 CSR matrix of shape (n_nodes, n_nodes)
+            with zero diagonal and sorted indices.
     """
-    if np.iscomplexobj(adjacency):
-        raise ValueError("Graph weights must be real.")
     graph = sparse.csr_matrix(adjacency, dtype=np.float64, copy=True)
-    if graph.shape[0] != graph.shape[1] or graph.shape[0] == 0:
-        raise ValueError("Expected a nonempty square adjacency matrix.")
-    graph.sum_duplicates()
-    if not np.isfinite(graph.data).all() or (graph.data < 0).any():
-        raise ValueError("Graph weights must be finite and nonnegative.")
-    delta = graph - graph.T
-    scale = max(1.0, float(graph.data.max(initial=0)))
-    if np.abs(delta.data).max(initial=0) > 1e-10 * scale:
-        raise ValueError("Expected an undirected graph: adjacency must be symmetric.")
     graph = ((graph + graph.T) * 0.5).tocsr()
     graph.setdiag(0)
     graph.eliminate_zeros()
@@ -32,22 +24,20 @@ def prepare_graph(adjacency):
     return graph
 
 
-def partition_labels(labels, n_nodes):
-    """Validate an integer assignment per graph row (negative IDs allowed)."""
-    labels = np.asarray(labels)
-    if labels.shape != (n_nodes,) or not np.issubdtype(labels.dtype, np.integer):
-        raise ValueError("labels must be a one-dimensional integer array of length n_nodes.")
-    return labels
-
-
 def _modularity_csr(graph, labels, resolution):
-    """Modularity with adjacency-diagonal mass preserved for Louvain supernodes.
+    """Compute generalized modularity Q_gamma on a CSR graph (preserving diagonal supernode mass).
 
-    M=sum(A)=2m; a coarse diagonal stores twice its internal edge weight.
+    Args:
+        graph (scipy.sparse.csr_matrix): Symmetric float64 matrix of shape (n_nodes, n_nodes).
+        labels (np.ndarray): Int array of shape (n_nodes,), community assignments.
+        resolution (float): Positive resolution parameter gamma.
+
+    Returns:
+        float: Generalized modularity Q_gamma (0.0 if the graph has no edges).
     """
     total = float(graph.sum())
     if total == 0:
-        return 0.0  # Explicit convention for an edgeless graph.
+        return 0.0
     _, groups = np.unique(labels, return_inverse=True)
     degrees = np.asarray(graph.sum(axis=1)).ravel()
     group_degree = np.bincount(groups, weights=degrees)
@@ -57,20 +47,28 @@ def _modularity_csr(graph, labels, resolution):
 
 
 def modularity(adjacency, labels, resolution=1.0):
-    """Q_gamma = sum_C [internal_adjacency_C / (2m) - gamma*(degree_C/(2m))^2].
+    """Compute generalized modularity Q_gamma for a partition of an undirected weighted graph.
 
-    Input self-loops are removed. Scores with different resolutions optimize
-    different objectives and should not be ranked directly against each other.
+    Args:
+        adjacency (scipy.sparse.spmatrix | np.ndarray): Adjacency matrix of shape (n_nodes, n_nodes).
+        labels (np.ndarray): Int array of shape (n_nodes,), community IDs.
+        resolution (float): Resolution parameter gamma (default 1.0).
+
+    Returns:
+        float: Modularity score Q_gamma.
     """
-    if not np.isfinite(resolution) or resolution <= 0:
-        raise ValueError("resolution must be finite and positive.")
-    graph = prepare_graph(adjacency)
-    labels = partition_labels(labels, graph.shape[0])
-    return _modularity_csr(graph, labels, resolution)
+    return _modularity_csr(prepare_graph(adjacency), np.asarray(labels), resolution)
 
 
 def graph_summary(adjacency):
-    """Connectivity checks to run before interpreting clustering results."""
+    """Compute basic connectivity statistics for an undirected graph.
+
+    Args:
+        adjacency (scipy.sparse.spmatrix | np.ndarray): Adjacency matrix of shape (n_nodes, n_nodes).
+
+    Returns:
+        dict[str, int | float]: Keys 'n_nodes', 'n_edges', 'n_components', 'n_isolated', 'mean_degree'.
+    """
     graph = prepare_graph(adjacency)
     degrees = np.asarray(graph.sum(axis=1)).ravel()
     n_components, _ = connected_components(graph, directed=False)
@@ -84,18 +82,25 @@ def graph_summary(adjacency):
 
 
 def evaluate_partition(adjacency, labels, y_true=None, features=None):
-    """Standard Q (gamma=1), coverage, optional ARI/NMI and Davies-Bouldin.
+    """Score a graph clustering partition with modularity (gamma=1), coverage, and optional external metrics.
 
-    Negative cluster IDs mean unassigned (spectral isolates). They are excluded
-    from external scores and modularity, which uses the assigned induced graph.
-    Always compare coverage too. Ground-truth labels are used only here, after
-    clustering; they must have the same row order as the adjacency matrix.
-    Davies-Bouldin uses Euclidean distances on the supplied feature vectors,
-    not graph distances. Supply the train-normalized representation and report
-    which representation was used. Undefined cases receive NaN.
+    Negative cluster IDs (e.g., spectral isolates marked -1) are excluded from metric calculations
+    and reflected in ``coverage``.
+
+    Args:
+        adjacency (scipy.sparse.spmatrix | np.ndarray): Adjacency matrix of shape (n_nodes, n_nodes).
+        labels (np.ndarray): Int array of shape (n_nodes,), cluster assignments (< 0 means unassigned).
+        y_true (np.ndarray | None): Optional int array of shape (n_nodes,), ground-truth class labels
+            used retrospectively to compute ARI and NMI.
+        features (np.ndarray | None): Optional float array of shape (n_nodes, d), embedding vectors
+            used to compute Euclidean Davies-Bouldin score.
+
+    Returns:
+        dict[str, int | float]: Always includes 'n_clusters', 'coverage', and 'modularity'; adds
+            'ari' and 'nmi' if ``y_true`` is provided, and 'davies_bouldin' if ``features`` is provided.
     """
     graph = prepare_graph(adjacency)
-    labels = partition_labels(labels, graph.shape[0])
+    labels = np.asarray(labels)
     assigned = labels >= 0
     selected = labels[assigned]
     result = {
@@ -108,14 +113,10 @@ def evaluate_partition(adjacency, labels, y_true=None, features=None):
     }
     if y_true is not None:
         y_true = np.asarray(y_true)
-        if y_true.shape != labels.shape:
-            raise ValueError("y_true must have the same shape and row order as labels.")
         result["ari"] = float(adjusted_rand_score(y_true[assigned], selected)) if assigned.any() else float("nan")
         result["nmi"] = float(normalized_mutual_info_score(y_true[assigned], selected)) if assigned.any() else float("nan")
     if features is not None:
         features = np.asarray(features)
-        if features.ndim != 2 or features.shape[0] != len(labels) or not np.isfinite(features).all():
-            raise ValueError("features must be finite, with one row per graph node")
         result["davies_bouldin"] = (
             float(davies_bouldin_score(features[assigned], selected))
             if 1 < result["n_clusters"] < assigned.sum() else float("nan")
@@ -124,27 +125,35 @@ def evaluate_partition(adjacency, labels, y_true=None, features=None):
 
 
 def community_summary(labels, beats, y_true=None):
-    """Community IDs, sizes, mean waveforms and optional label-mixture counts.
+    """Summarise each community by its size, mean ECG waveform, and optional class label counts.
 
-    Use original preprocessed beats in graph row order, rather than eigenvectors
-    or PCA codes, for interpretable mean waveforms. Negative IDs are excluded.
-    Labels are used only to inspect communities after unsupervised clustering.
+    Args:
+        labels (np.ndarray): Int array of shape (n_nodes,), community IDs (< 0 excluded).
+        beats (np.ndarray): Float array of shape (n_nodes, n_samples), preprocessed beat waveforms.
+        y_true (np.ndarray | None): Optional int array of shape (n_nodes,), ground-truth class labels.
+
+    Returns:
+        dict[str, np.ndarray]: Dictionary with:
+            - 'community_ids': Int array of shape (n_communities,).
+            - 'sizes': Int64 array of shape (n_communities,).
+            - 'mean_beats': Float64 array of shape (n_communities, n_samples).
+            - 'classes': Int array of shape (n_classes,) (only if ``y_true`` is provided).
+            - 'label_counts': Int64 array of shape (n_communities, n_classes) (only if ``y_true`` is provided).
     """
     beats = np.asarray(beats)
-    if beats.ndim != 2 or not np.isfinite(beats).all():
-        raise ValueError("beats must be a finite (n_nodes, n_samples) array")
-    labels = partition_labels(labels, len(beats))
+    labels = np.asarray(labels)
     assigned = labels >= 0
     communities, inverse = np.unique(labels[assigned], return_inverse=True)
     sizes = np.bincount(inverse, minlength=len(communities))
     sums = np.zeros((len(communities), beats.shape[1]), dtype=float)
     np.add.at(sums, inverse, beats[assigned])
-    result = {"community_ids": communities, "sizes": sizes,
-              "mean_beats": sums / np.maximum(sizes[:, None], 1)}
+    result = {
+        "community_ids": communities,
+        "sizes": sizes,
+        "mean_beats": sums / np.maximum(sizes[:, None], 1),
+    }
     if y_true is not None:
         y_true = np.asarray(y_true)
-        if y_true.shape != labels.shape:
-            raise ValueError("y_true must have the same shape and row order as labels")
         classes, class_ids = np.unique(y_true[assigned], return_inverse=True)
         counts = np.zeros((len(communities), len(classes)), dtype=np.int64)
         np.add.at(counts, (inverse, class_ids), 1)

@@ -3,7 +3,6 @@
 Run ``python -m src.preprocess --diagnostics`` to also inspect beat lengths,
 window coverage by class, and exact duplicate counts.
 """
-
 import argparse
 
 import numpy as np
@@ -13,7 +12,14 @@ from src.data import duplicate_report, load_raw, process, save_split, stratified
 
 
 def prepare_splits(diagnostics: bool = False) -> None:
-    """Keep the supplied test set separate and split training beats by class."""
+    """Load raw CSVs, split train/val stratified by class, normalise, and save .npz splits.
+
+    Args:
+        diagnostics (bool): If True, print classwise window coverage and duplicate beat counts.
+
+    Returns:
+        None
+    """
     train_signals, train_labels = load_raw(config.RAW_DIR / "mitbih_train.csv")
     test_signals, test_labels = load_raw(config.RAW_DIR / "mitbih_test.csv")
     train_rows, val_rows = stratified_val_split(train_labels, config.VAL_FRAC, config.SEED)
@@ -36,21 +42,34 @@ def prepare_splits(diagnostics: bool = False) -> None:
 
 
 def describe_windows(lengths: np.ndarray, labels: np.ndarray) -> None:
-    """Report how frequently candidate windows fit without padding, using train only."""
+    """Print per-class median beat lengths and padding-free coverage for candidate window widths.
+
+    Args:
+        lengths (np.ndarray): Int64 array of shape (n_beats,), true beat lengths.
+        labels (np.ndarray): Int64 array of shape (n_beats,), class labels in 0..4.
+
+    Returns:
+        None
+    """
     print(f"Train beat length: min={lengths.min()}, median={np.median(lengths):g}, max={lengths.max()}")
     windows = sorted({config.WINDOW_LEN, 50, 60, 70, 80, 90, 100})
     for class_id, class_name in enumerate(config.CLASS_NAMES):
         class_lengths = lengths[labels == class_id]
-        if not len(class_lengths):
+        if len(class_lengths) == 0:
             continue
-        coverage = ", ".join(
-            f"{width}: {np.mean(class_lengths >= width):.1%}" for width in windows
-        )
+        coverage = ", ".join(f"{w}: {np.mean(class_lengths >= w):.1%}" for w in windows)
         print(f"  {class_name}: median={np.median(class_lengths):g}; coverage by samples [{coverage}]")
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Run preprocessing from the command line."""
+    """CLI entry point for preprocessing the raw Kaggle MIT-BIH CSV files.
+
+    Args:
+        argv (list[str] | None): Optional CLI argument list (uses sys.argv if None).
+
+    Returns:
+        None
+    """
     parser = argparse.ArgumentParser(description="Create train, validation, and test ECG files.")
     parser.add_argument("--diagnostics", action="store_true", help="Report padding coverage and exact duplicates.")
     args = parser.parse_args(argv)

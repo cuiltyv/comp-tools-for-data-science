@@ -1,5 +1,4 @@
-"""Explore the processed dataset: ``python -m src.guide --split train``."""
-
+"""Inspect shapes and class counts of a processed split: ``python -m src.guide --split train``."""
 import argparse
 
 import numpy as np
@@ -9,7 +8,14 @@ from src.data import load_split
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Show the full and windowed signal shapes and the shared class counts."""
+    """Print the full/window signal shapes and class counts for one processed split.
+
+    Args:
+        argv (list[str] | None): Optional CLI argument list (uses sys.argv if None).
+
+    Returns:
+        None
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--split", choices=("train", "val", "test"), default="train")
     args = parser.parse_args(argv)
