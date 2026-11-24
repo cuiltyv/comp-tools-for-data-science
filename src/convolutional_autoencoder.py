@@ -1,12 +1,13 @@
 """Train the 1D ECG convolutional autoencoder and export its bottleneck codes."""
 import argparse
 import math
-
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
+from tqdm import tqdm
 
 from src import config
 from src.data import load_arrays
@@ -159,7 +160,7 @@ def train_autoencoder(
         epochs (int): Number of training epochs.
         batch_size (int): Mini-batch size.
         seed (int): Random seed for model initialisation and shuffling.
-        device (str | torch.device | None): Compute device; defaults to CUDA if available else CPU.
+        device (str | torch.device | None): Compute device; defaults to CUDA, then MPS, then CPU.
 
     Returns:
         tuple[CNNAutoencoder, pd.DataFrame, int]:
@@ -167,7 +168,15 @@ def train_autoencoder(
             - history: DataFrame with columns ['epoch', 'train', 'validation'].
             - best_epoch: 1-indexed epoch with lowest validation masked MSE.
     """
-    device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    if device is None:
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif torch.backends.mps.is_available():
+            device = "mps"
+        else:
+            device = "cpu"
+    device = torch.device(device)
+    print(f"device: {device}")
     torch.manual_seed(seed)
     model = CNNAutoencoder(X_train.shape[1], code_size).to(device)
 
@@ -180,11 +189,13 @@ def train_autoencoder(
 
     best_loss, best_state, best_epoch = math.inf, None, 0
     history = []
+    print(f"Training ae_{code_size} on {device} ({epochs} epochs, {len(train_loader)} batches/epoch)")
 
     for epoch in range(1, epochs + 1):
         model.train()
         squared_error, real_samples = 0.0, 0
-        for signals, mask in train_loader:
+        progress = tqdm(train_loader, desc=f"Epoch {epoch:02d}/{epochs}", leave=False)
+        for signals, mask in progress:
             signals, mask = signals.to(device), mask.to(device)
             optimizer.zero_grad()
             loss = masked_mse(model(signals), signals, mask)
@@ -193,12 +204,16 @@ def train_autoencoder(
             count = mask.sum().item()
             squared_error += loss.item() * count
             real_samples += count
+            progress.set_postfix(train_mse=f"{squared_error / real_samples:.5f}")
 
+        train_loss = squared_error / real_samples
         val_loss = validation_loss(model, val_loader, device)
-        history.append({"epoch": epoch, "train": squared_error / real_samples, "validation": val_loss})
-        if val_loss < best_loss:
+        history.append({"epoch": epoch, "train": train_loss, "validation": val_loss})
+        is_best = val_loss < best_loss
+        if is_best:
             best_loss, best_epoch = val_loss, epoch
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        print(f"Epoch {epoch:02d}/{epochs} | train_mse={train_loss:.5f} | val_mse={val_loss:.5f}{' *' if is_best else ''}")
 
     model.load_state_dict(best_state)
     return model.eval(), pd.DataFrame(history), best_epoch
@@ -303,7 +318,6 @@ def plot_reconstructions(
     Returns:
         None
     """
-    import matplotlib.pyplot as plt
 
     classes, rows = np.unique(labels, return_index=True)
     rebuilt = predict(model, signals[rows])
@@ -331,7 +345,6 @@ def plot_training_curves(histories: dict[int, pd.DataFrame]) -> None:
     Returns:
         None
     """
-    import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots(figsize=(7, 4), layout="constrained")
     for d, history in histories.items():
@@ -353,11 +366,12 @@ def main(argv: list[str] | None = None) -> None:
         None
     """
     parser = argparse.ArgumentParser(description=__doc__)
+    #the nargs + makes things a list and executes things with given parameters sequentially
     parser.add_argument("--dims", nargs="+", type=int, default=config.EMBED_DIMS)
     parser.add_argument("--variant", choices=("window", "full"), default=config.INPUT_VARIANT)
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--batch-size", type=int, default=256)
-    parser.add_argument("--device", help="PyTorch device; defaults to CUDA if available, otherwise CPU.")
+    parser.add_argument("--device", help="PyTorch device; defaults to CUDA, then MPS, then CPU.")
     parser.add_argument("--include-test", action="store_true", help="Also export test codes for final evaluation.")
     args = parser.parse_args(argv)
     export_autoencoders(args.dims, variant=args.variant, epochs=args.epochs, batch_size=args.batch_size,
