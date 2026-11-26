@@ -14,7 +14,7 @@ from src.embeddings import load_embedding
 from src.graph_utils import graph_summary
 from src.lsh import SimHashLSH, build_knn_graph, exact_knn, neighbour_recall, save_graph
 
-# Default (num_bands, bits_per_band) sweep around the 16 x 8 starting point
+# Default (num_bands, bits_per_band) sweep around the 16 x 16 starting point
 DEFAULT_LSH_GRID = [
     (8, 6), (16, 8), (32, 10),
     (8, 12), (16, 12), (32, 12),
@@ -176,7 +176,7 @@ def plot_lsh_tradeoff(results: pd.DataFrame, k: int = 10) -> None:
 def build_and_save_graphs(
     names: list[str],
     num_bands: int = 16,
-    bits_per_band: int = 8,
+    bits_per_band: int = 16,
     k: int = 10,
     mutual: bool = False,
     seed: int = config.SEED,
@@ -238,7 +238,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--n-queries", type=int, default=2000, help="Validation queries used for LSH sweeps.")
     parser.add_argument("--ks", nargs="+", type=int, default=[10, 15, 20])
     parser.add_argument("--bands", type=int, default=16, help="Bands (L) used when building saved training graphs.")
-    parser.add_argument("--bits", type=int, default=8, help="Bits per band (r) used when building saved training graphs.")
+    parser.add_argument("--bits", type=int, default=16, help="Bits per band (r) used when building saved training graphs.")
     parser.add_argument("--graph-k", type=int, default=10, help="k used when building saved training graphs.")
     parser.add_argument("--mutual", action="store_true", help="Build mutual kNN graphs instead of union kNN.")
     parser.add_argument("--skip-benchmark", action="store_true", help="Only build and save training graphs.")
