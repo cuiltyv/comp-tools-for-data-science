@@ -16,13 +16,10 @@ from src.lsh import SimHashLSH, build_knn_graph, exact_knn, neighbour_recall, sa
 
 # Default (num_bands, bits_per_band) sweep around the 16 x 8 starting point
 DEFAULT_LSH_GRID = [
-    (8, 6),
-    (12, 8),
-    (16, 8),
-    (24, 8),
-    (16, 10),
-    (24, 10),
-    (32, 10),
+    (8, 6), (16, 8), (32, 10),
+    (8, 12), (16, 12), (32, 12),
+    (8, 16), (16, 16), (32, 16),
+    (16, 20), (32, 20),
 ]
 
 

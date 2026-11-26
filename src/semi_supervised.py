@@ -248,7 +248,7 @@ def run_e4(
     budgets: tuple[float, ...] = (0.01, 0.05, 0.10),
     seeds: tuple[int, ...] = (42, 43, 44),
     num_bands: int = 16,
-    bits_per_band: int = 8,
+    bits_per_band: int = 16,
     k: int = 10,
 ) -> tuple[pd.DataFrame, dict]:
     """Run the full E4 semi-supervised benchmark across representations, budgets, and seeds.
@@ -428,7 +428,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--budgets", nargs="+", type=float, default=[0.01, 0.05, 0.10])
     parser.add_argument("--seeds", nargs="+", type=int, default=[42, 43, 44])
     parser.add_argument("--bands", type=int, default=16)
-    parser.add_argument("--bits", type=int, default=8)
+    parser.add_argument("--bits", type=int, default=16)
     parser.add_argument("--k", type=int, default=10)
     args = parser.parse_args(argv)
 
