@@ -55,12 +55,12 @@ python -m src.representations --names raw pca_8 pca_32 ae_8 ae_32
 
 ### Step 3 — Benchmark LSH & Build Training Graphs (E2 / Step 5)
 ```bash
-# Option A: run both validation LSH sweeps and build training graphs (16x8, k=10 union)
+# Option A: run both validation LSH sweeps and build training graphs (16x16, k=10 union)
 python -m src.run_e2_lsh
 
 # Option B: sweep first, inspect e2_lsh_recall_vs_time.png, then build graphs with chosen L, r, k
 python -m src.run_e2_lsh --skip-graphs
-python -m src.run_e2_lsh --skip-benchmark --bands 16 --bits 8 --graph-k 10
+python -m src.run_e2_lsh --skip-benchmark --bands 16 --bits 16 --graph-k 10
 ```
 Saves `results/e2_lsh_benchmark.csv`, `results/e2_holter_extrapolation.csv`, `results/e2_graph_summary.csv`, `results/figures/e2_lsh_recall_vs_time.png`, and sparse training graphs under `data/graphs/`.
 
