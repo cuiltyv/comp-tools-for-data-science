@@ -1,6 +1,8 @@
 """Train the 1D ECG convolutional autoencoder and export its bottleneck codes."""
 import argparse
+import json
 import math
+from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -238,6 +240,76 @@ def predict(model: nn.Module, signals: np.ndarray, batch_size: int = 1024) -> np
     return np.concatenate([model(batch.to(device)).cpu().numpy() for batch in inputs.split(batch_size)])
 
 
+def pretrained_checkpoint_dir(code_size: int, variant: str = config.INPUT_VARIANT) -> Path:
+    """Return the committed pretrained checkpoint directory for an autoencoder size.
+
+    Args:
+        code_size (int): Bottleneck embedding dimension (e.g., 4, 8, 16, 32).
+        variant (str): Input signal variant, 'window' (50 samples) or 'full' (187 samples).
+
+    Returns:
+        Path: Directory under ``<repo>/models/`` holding ``weights.pt`` and ``training_history.json``.
+    """
+    folder = f"ae_{code_size}" if variant == "window" else f"ae_{code_size}_{variant}"
+    return config.ROOT / "models" / folder
+
+
+def save_pretrained_checkpoint(model: CNNAutoencoder, history: pd.DataFrame, checkpoint_dir: Path) -> None:
+    """Save CPU model weights and JSON training history for cross-machine reproducibility.
+
+    Args:
+        model (CNNAutoencoder): Trained autoencoder (best validation state).
+        history (pd.DataFrame): DataFrame with columns ['epoch', 'train', 'validation'].
+        checkpoint_dir (Path): Target checkpoint directory under ``models/``.
+
+    Returns:
+        None
+    """
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()}, checkpoint_dir / "weights.pt")
+    records = history[["epoch", "train", "validation"]].to_dict(orient="records")
+    (checkpoint_dir / "training_history.json").write_text(json.dumps(records, indent=2))
+
+
+def load_pretrained_autoencoder(
+    input_samples: int,
+    code_size: int,
+    checkpoint_dir: Path,
+    device: str | torch.device = "cpu",
+) -> tuple[CNNAutoencoder, pd.DataFrame | None, int | None]:
+    """Load a committed autoencoder ``weights.pt`` checkpoint (and optional JSON history).
+
+    Args:
+        input_samples (int): Number of samples per beat (e.g., 50 or 187).
+        code_size (int): Bottleneck embedding dimension.
+        checkpoint_dir (Path): Directory containing ``weights.pt`` (and optionally ``training_history.json``).
+        device (str | torch.device): Inference device (defaults to 'cpu' for cross-machine consistency).
+
+    Returns:
+        tuple[CNNAutoencoder, pd.DataFrame | None, int | None]:
+            - model: Loaded ``CNNAutoencoder`` in eval mode on ``device``.
+            - history: DataFrame with columns ['epoch', 'train', 'validation'], or None if absent.
+            - best_epoch: 1-indexed epoch with lowest validation masked MSE, or None if no history.
+    """
+    weights_path = checkpoint_dir / "weights.pt"
+    try:
+        state = torch.load(weights_path, map_location="cpu", weights_only=True)
+    except TypeError:
+        state = torch.load(weights_path, map_location="cpu")
+
+    model = CNNAutoencoder(input_samples, code_size)
+    model.load_state_dict(state)
+    model = model.to(torch.device(device)).eval()
+
+    history_path = checkpoint_dir / "training_history.json"
+    if history_path.is_file():
+        history = pd.DataFrame(json.loads(history_path.read_text()))
+        best_idx = int(history["validation"].idxmin())
+        best_epoch = int(history.loc[best_idx, "epoch"])
+        return model, history, best_epoch
+    return model, None, None
+
+
 def export_autoencoders(
     dimensions: list[int],
     *,
@@ -246,16 +318,25 @@ def export_autoencoders(
     batch_size: int = 256,
     device: str | None = None,
     include_test: bool = False,
+    use_pretrained: bool = True,
+    save_pretrained: bool = False,
 ) -> None:
-    """Train one autoencoder per dimension and save embeddings, weights, histories, and plots.
+    """Export autoencoder embeddings, weights, histories, and plots for each dimension.
+
+    When ``use_pretrained=True`` and a committed ``models/ae_<d>/weights.pt`` exists, loads the
+    frozen weights on CPU by default so all machines produce identical embeddings and downstream
+    graphs. Pass ``use_pretrained=False`` (or CLI ``--retrain``) to train from scratch.
 
     Args:
-        dimensions (list[int]): Bottleneck dimensions to train (e.g., [4, 8, 16, 32]).
+        dimensions (list[int]): Bottleneck dimensions to export (e.g., [4, 8, 16, 32]).
         variant (str): Input signal variant, 'window' (50 samples) or 'full' (187 samples).
-        epochs (int): Training epochs per model.
+        epochs (int): Training epochs per model (used when training from scratch).
         batch_size (int): Mini-batch size.
-        device (str | None): Optional PyTorch device name ('cpu', 'cuda', 'mps').
+        device (str | None): Optional PyTorch device name ('cpu', 'cuda', 'mps'). Defaults to 'cpu'
+            for pretrained inference and CUDA -> MPS -> CPU when training from scratch.
         include_test (bool): If True, also encode and save the test split.
+        use_pretrained (bool): If True, load committed ``models/ae_<d>/weights.pt`` when available.
+        save_pretrained (bool): If True, save newly trained checkpoints into ``models/``.
 
     Returns:
         None
@@ -271,32 +352,62 @@ def export_autoencoders(
     histories = {}
 
     for d in dimensions:
-        model, history, best_epoch = train_autoencoder(
-            splits["train"][key], masks["train"],
-            splits["val"][key], masks["val"],
-            code_size=d, epochs=epochs, batch_size=batch_size, seed=config.SEED, device=device,
-        )
-        best_val = float(history.loc[best_epoch - 1, "validation"])
         name = f"ae_{d}"
         folder = config.EMBED_DIR / name
+        ckpt_dir = pretrained_checkpoint_dir(d, variant)
+        ckpt_weights = ckpt_dir / "weights.pt"
+
+        if use_pretrained and ckpt_weights.is_file():
+            infer_device = device if device is not None else "cpu"
+            model, history, best_epoch = load_pretrained_autoencoder(width, d, ckpt_dir, device=infer_device)
+            if history is not None and best_epoch is not None:
+                best_val = float(history.loc[history["epoch"] == best_epoch, "validation"].iloc[0])
+                trained_epochs = int(history["epoch"].max())
+            else:
+                val_ds = TensorDataset(
+                    torch.as_tensor(splits["val"][key], dtype=torch.float32),
+                    torch.as_tensor(masks["val"]),
+                )
+                val_loader = DataLoader(val_ds, batch_size=batch_size)
+                best_val = validation_loss(model, val_loader, next(model.parameters()).device)
+                best_epoch, trained_epochs = 0, epochs
+            source = "pretrained"
+            print(f"{name}: loaded pretrained weights from {ckpt_weights.relative_to(config.ROOT)} "
+                  f"(device={infer_device}, best epoch {best_epoch}, validation masked MSE {best_val:.5f})")
+        else:
+            model, history, best_epoch = train_autoencoder(
+                splits["train"][key], masks["train"],
+                splits["val"][key], masks["val"],
+                code_size=d, epochs=epochs, batch_size=batch_size, seed=config.SEED, device=device,
+            )
+            best_val = float(history.loc[best_epoch - 1, "validation"])
+            trained_epochs = epochs
+            source = "trained"
+            if save_pretrained:
+                save_pretrained_checkpoint(model, history, ckpt_dir)
+                print(f"{name}: saved canonical checkpoint to {ckpt_dir.relative_to(config.ROOT)}")
+            print(f"{name}: best epoch {best_epoch}, validation masked MSE {best_val:.5f}")
+
         metadata = {
             "method": "cnn_autoencoder",
             "input_variant": variant,
+            "source": source,
             "best_epoch": best_epoch,
             "best_val_loss": best_val,
-            "epochs": epochs,
+            "epochs": trained_epochs,
         }
         for split_name, data in splits.items():
             codes = predict(model.encoder, data[key], batch_size=batch_size)
             save_embedding(name, split_name, codes, data["y"], idx=data["idx"], metadata=metadata)
-        torch.save({k: v.cpu() for k, v in model.state_dict().items()}, folder / "weights.pt")
-        history.to_csv(folder / "training_history.csv", index=False)
-        histories[d] = history
+        torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()}, folder / "weights.pt")
+        if history is not None:
+            history.to_csv(folder / "training_history.csv", index=False)
+            histories[d] = history
         if d == plot_dim:
             plot_reconstructions(model, splits["val"][key], masks["val"], splits["val"]["y"], d)
-        print(f"{name}: best epoch {best_epoch}, validation masked MSE {best_val:.5f}")
 
-    plot_training_curves(histories)
+    if histories:
+        plot_training_curves(histories)
 
 
 def plot_reconstructions(
@@ -373,9 +484,19 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--device", help="PyTorch device; defaults to CUDA, then MPS, then CPU.")
     parser.add_argument("--include-test", action="store_true", help="Also export test codes for final evaluation.")
+    parser.add_argument("--retrain", action="store_true", help="Train from scratch instead of loading committed models/ae_*/weights.pt.")
+    parser.add_argument("--save-pretrained", action="store_true", help="Save trained weights and history under models/ for cross-machine reuse.")
     args = parser.parse_args(argv)
-    export_autoencoders(args.dims, variant=args.variant, epochs=args.epochs, batch_size=args.batch_size,
-                        device=args.device, include_test=args.include_test)
+    export_autoencoders(
+        args.dims,
+        variant=args.variant,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        device=args.device,
+        include_test=args.include_test,
+        use_pretrained=not args.retrain,
+        save_pretrained=args.save_pretrained,
+    )
 
 
 if __name__ == "__main__":

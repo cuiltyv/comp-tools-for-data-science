@@ -48,7 +48,7 @@ python -m src.pca --dims 8 32
 python -m src.convolutional_autoencoder --dims 8 32
 python -m src.representations --names raw pca_8 pca_32 ae_8 ae_32
 ```
-- `src.convolutional_autoencoder` automatically selects **CUDA → MPS → CPU** (override with `--device cpu|mps|cuda`).
+- `src.convolutional_autoencoder` loads the committed checkpoints in `models/ae_*/weights.pt` on CPU by default so all machines get identical embeddings and downstream results (pass `--retrain` to train from scratch; training automatically selects **CUDA → MPS → CPU**, override with `--device cpu|mps|cuda`).
 - Omit `--dims` to sweep all four sizes `[4, 8, 16, 32]`.
 - Validation E1 results are saved to `results/e1_representation_metrics.csv` and `results/figures/e1_purity_vs_dims.png`.
 - **Key E1 finding:** 32 dimensions outperform 8 dimensions on rare classes `S` and `F`, and `ae_32` beats both `pca_32` and `raw` on the linear probe (`macro_f1 = 0.685` vs `0.577` / `0.576`). Because of this, E2–E4 default to `raw pca_32 ae_32`.
@@ -122,13 +122,3 @@ A = load_graph("ae_32_k10_union")                 # sparse (78798, 78798) CSR ma
 ```
 
 ---
-
-## 4. Running Tests
-
-Run the synthetic unit and end-to-end test suite from the repository root:
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-See [REMAINING_TODOS.md](REMAINING_TODOS.md) for the current experiment & report checklist.
